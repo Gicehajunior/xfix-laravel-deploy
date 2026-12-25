@@ -1,0 +1,20 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class CronRun extends Model
+{
+    protected $table = 'cron_runs';
+
+    protected $fillable = [
+        'service_name',
+        'service_entity_id',
+        'run_started_at',
+        'run_completed_at',
+        'status',
+        'message',
+        'created_by',
+    ];
+}

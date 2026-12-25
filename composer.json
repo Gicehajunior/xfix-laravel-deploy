@@ -1,0 +1,36 @@
+{
+    "name": "xfix/laravel-deploy",
+    "version": "1.0.0",
+    "description": "Zero-friction Laravel deployment pipeline configured via .xfixrc.json with Artisan installer, packager, FTP/SFTP uploader, and GitHub Actions workflow.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "laravel",
+        "deploy",
+        "pipeline",
+        "xfix",
+        "xfixrc",
+        "ftp"
+    ],
+    "require": {
+        "php": "^8.2",
+        "ext-zip": "*",
+        "guzzlehttp/guzzle": "^7.0",
+        "illuminate/console": "^10.0|^11.0|^12.0",
+        "illuminate/support": "^10.0|^11.0|^12.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Xfix\\Deploy\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Xfix\\Deploy\\XfixDeployServiceProvider"
+            ]
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

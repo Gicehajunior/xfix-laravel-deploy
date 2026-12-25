@@ -1,0 +1,1432 @@
+<?php
+
+namespace App\Http\Controllers\Custom\Api;
+
+use Illuminate\Http\Request;
+
+// Additionals
+use Exception;
+use ZipArchive;
+use App\Models\CronJob;
+use App\Models\CronRun; 
+use App\Models\SystemActivity;
+use App\Http\Controllers\Controller;
+
+/**
+ * Class DeploymentApiController
+ * Handles application deployment via API with cron-based processing.
+ */
+class DeploymentApiController extends Controller
+{ 
+    public $clientId; 
+    
+    public $businessId;
+
+    public $remoteBasePath;
+
+    public $deployPath;
+    
+    public $backupPath;
+
+    public $stagingPath;
+
+    /**
+     * Service name for deployment in cron_runs table
+     */
+    const SERVICE_NAME = 'deployment_processing';
+
+    private array $restoreBackupExceptions = [];
+
+    /**
+     * DeploymentApiController constructor. 
+     */
+    public function __construct()
+    {
+        // ...
+    }
+
+    /**
+     * Upload deployment package and register for cron processing
+     * Handles staging bootstrap, validation, and job registration
+     *
+     * @param Request $request
+     * @return array
+     */
+    public function cliDeploy(Request $request)
+    {
+        set_time_limit(0);
+        ignore_user_abort(true);
+
+        try {
+            $input = $request->all();
+
+            $this->clientId   = $input['clientId'] ?? null;
+            $this->businessId = $input['businessId'] ?? null;
+
+            /**
+             * Validate required inputs
+             */
+            if (empty($input['remotePath']) || empty($input['deployPath'])) {
+                throw new Exception('Both remotePath and deployPath are required');
+            }
+
+            /**
+             * Resolve paths independently
+             */
+            $this->remoteBasePath = $remoteBasePath = rtrim($this->resolveRemotePath($input['remotePath']), '/\\');
+            $this->deployPath = $deployPath     = rtrim($this->resolveDeployPath($input['deployPath']), '/\\'); 
+
+            /**
+             * Ensure staging directory exists
+             */
+            $this->stagingPath = $stagingPath = $remoteBasePath . DIRECTORY_SEPARATOR . '.deployment_staging';
+
+            /**
+             * Ensure staging directory exists (ONLY directory, not file)
+             */
+            if (!is_dir($stagingPath)) {
+                if (!mkdir($stagingPath, 0755, true)) {
+                    throw new Exception('Failed to create staging directory: ' . $stagingPath);
+                }
+            }
+
+            $this->logInfo("Staging directory created: {$stagingPath}");
+
+            /**
+             * Bootstrap deploy.zip from remotePath root if missing in staging
+             */
+            $sourceZip = $remoteBasePath . DIRECTORY_SEPARATOR . 'deploy.zip';
+            $targetZip = $stagingPath . DIRECTORY_SEPARATOR . 'deploy.zip';
+
+            if (!file_exists($sourceZip)) {
+                throw new Exception("Deployment package not found at source: {$sourceZip}");
+            }
+
+            if (!is_file($sourceZip)) {
+                throw new Exception("Deployment package not found at source: {$sourceZip}");
+            }
+            
+            if (!is_readable($sourceZip)) {
+                throw new Exception("Deployment package is not readable: {$sourceZip}");
+            }
+            
+            if (!is_writable($stagingPath)) {
+                throw new Exception("Staging directory is not writable: {$stagingPath}");
+            }
+            
+            if (!@copy($sourceZip, $targetZip)) {
+                $error = error_get_last();
+                throw new Exception("Failed to copy deploy.zip: " . ($error['message'] ?? 'unknown error'));
+            }
+
+            $this->logInfo("Deployment package bootstrapped into staging"); 
+
+            /**
+             * Define working paths
+             */
+            $deployZipPath = $stagingPath . DIRECTORY_SEPARATOR . 'deploy.zip';
+            $metaFilePath  = $stagingPath . DIRECTORY_SEPARATOR . 'deploy_meta.json';
+
+            $this->logInfo("Deployment initiated");
+            $this->logInfo("Remote: {$remoteBasePath}");
+            $this->logInfo("Deploy: {$deployPath}");
+
+            /**
+             * Validate ZIP exists
+             */
+            if (!file_exists($deployZipPath)) {
+                throw new Exception("Deployment package not found: {$deployZipPath}");
+            }
+
+            $this->validateZipFile($deployZipPath);
+
+            /**
+             * Integrity check
+             */
+            $zipHash = md5_file($deployZipPath);
+
+            if (!empty($input['hash']) && $input['hash'] !== $zipHash) {
+                @unlink($deployZipPath);
+                throw new Exception('Integrity check failed: invalid package hash');
+            }
+
+            /**
+             * Build deployment metadata
+             */
+            $deploymentMeta = [
+                'remote_path'   => $remoteBasePath,
+                'deploy_path'   => $deployPath,
+                'staging_path'  => $stagingPath,
+
+                'backup_path'   => $deployPath . DIRECTORY_SEPARATOR . 'backups',
+
+                'client_id'     => $this->clientId,
+                'business_id'   => $this->businessId,
+                'user_id'       => auth()->id ?? null,
+
+                'upload_time'   => now(),
+
+                'zip_size'      => filesize($deployZipPath),
+                'zip_hash'      => $zipHash,
+
+                'allowBackup'   => $input['allowBackup'] ?? false,
+
+                'status'        => 'pending',
+
+                'options'       => [
+                    'runMigrations' => $input['runMigrations'] ?? true,
+                    'clearCache'    => $input['clearCache'] ?? true,
+                    'runComposer'   => $input['runComposer'] ?? false,
+                ]
+            ];
+
+            $writeResult = file_put_contents(
+                $metaFilePath,
+                json_encode($deploymentMeta, JSON_PRETTY_PRINT)
+            );
+            
+            if ($writeResult === false) {
+                throw new Exception('Failed to write deployment metadata file: ' . $metaFilePath);
+            }
+
+            /**
+             * Register deployment job
+             */
+            $jobId = $this->createCronJob($deploymentMeta);
+            $cronRunId = $this->registerWithCronSystem($jobId, $deploymentMeta);
+
+            $this->logInfo("Deployment queued: {$jobId} | Cron: {$cronRunId}");
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Deployment package uploaded and scheduled for processing',
+                'data' => [
+                    'job_id'              => $jobId,
+                    'cron_run_id'        => $cronRunId,
+
+                    'remote_path'        => $remoteBasePath,
+                    'deploy_path'        => $deployPath,
+                    'staging_path'       => $stagingPath,
+
+                    'status'             => 'pending',
+                    'estimated_completion' => date('Y-m-d H:i:s', strtotime('+5 minutes')),
+                    'status_check_url'    => "/api/deployment/status/{$jobId}"
+                ]
+            ]);
+
+        } catch (Exception $e) {
+            $this->logError('Deployment failed: ' . $e->getMessage());
+
+            return response()->json([
+                'success' => false,
+                'data'    => null,
+                'message' => $e->getMessage()
+            ]);
+        }
+    }
+
+    private function normalizeDeploymentOptions(array $options): array
+    {
+        $keys = ['runMigrations', 'clearCache', 'runComposer'];
+
+        $normalized = [];
+
+        foreach ($keys as $key) {
+            if (!array_key_exists($key, $options)) {
+                $normalized[$key] = false;
+                continue;
+            }
+
+            $value = filter_var(
+                $options[$key],
+                FILTER_VALIDATE_BOOLEAN,
+                FILTER_NULL_ON_FAILURE
+            );
+
+            if ($value === null) {
+                throw new \Exception("Invalid boolean value for option: {$key}");
+            }
+
+            $normalized[$key] = $value;
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * Cron endpoint to process pending deployment jobs
+     * This is called by your cron scheduler, matches the pattern of bulk_reminder_processing
+     * 
+     * @param Request $request
+     * @return array
+     */
+    public function processDeploymentCron(Request $request)
+    {
+        set_time_limit(0);
+        ignore_user_abort(true);
+        ini_set('memory_limit', '512M');
+    
+        $cronRunId = null;
+        $jobsProcessed = 0;
+        $jobsFailed = 0;
+        $jobsFound = 0;
+    
+        // Shared rollback context
+        $rollbackContext = [
+            'allowBackup' => false,
+            'deploymentStarted' => false,
+            'backupPath' => null,
+            'deployPath' => null,
+            'cronRunId' => null,
+        ];
+
+        $this->restoreBackupExceptions = [
+            "vendor", "node_modules", ".env"
+        ];
+    
+        // Register shutdown handler EARLY
+        register_shutdown_function(function () use (&$rollbackContext) {
+            $error = error_get_last();
+    
+            if ($error !== null) {
+                error_log("FATAL ERROR: " . json_encode($error));
+    
+                if (
+                    $rollbackContext['allowBackup'] &&
+                    $rollbackContext['deploymentStarted'] &&
+                    $rollbackContext['backupPath'] &&
+                    $rollbackContext['deployPath']
+                ) {
+                    try {
+                        (new self())->restoreBackup(
+                            $rollbackContext['backupPath'],
+                            $rollbackContext['deployPath']
+                        );
+    
+                        error_log("Rollback executed via shutdown handler");
+                    } catch (\Throwable $e) {
+                        error_log("Rollback failed in shutdown: " . $e->getMessage());
+                    }
+                }
+            }
+        });
+    
+        try {
+            $pendingCronRuns = CronRun::query()
+                ->where('service_name', self::SERVICE_NAME)
+                ->where('status', 'pending')
+                ->orderBy('created_at', 'asc')
+                ->get();
+    
+            $jobsFound = count($pendingCronRuns);
+    
+            if ($jobsFound === 0) {
+                return [
+                    'success' => true,
+                    'message' => 'No pending deployment jobs to process',
+                    'data' => [
+                        'jobs_processed' => 0,
+                        'jobs_found' => 0
+                    ]
+                ];
+            }
+    
+            $this->logInfo("Found {$jobsFound} pending deployment jobs");
+    
+            foreach ($pendingCronRuns as $cronRun) {
+                $cronRunId = $cronRun->id;
+    
+                try {
+                    // Mark cron run as running
+                    CronRun::query()->where('id', $cronRunId)->update([
+                        'status' => 'running',
+                        'run_started_at' => now()
+                    ]);
+    
+                    $jobId = $cronRun->service_entity_id;
+                    $job = CronJob::query()->find($jobId);
+    
+                    if (!$job) {
+                        throw new \Exception("Deployment job not found: {$jobId}");
+                    }
+    
+                    CronJob::query()->where('id', $job->id)->update([
+                        'status' => 'in_progress',
+                        'started_at' => now()
+                    ]);
+    
+                    // Parse metadata
+                    $metadata = !empty($job->metadata)
+                        ? json_decode($job->metadata, true)
+                        : [];
+    
+                    if (empty($metadata['deploy_path']) || empty($metadata['staging_path'])) {
+                        throw new \Exception('Invalid deployment metadata');
+                    }
+                    
+                    $this->deployPath = $deployPath  = $metadata['deploy_path'];
+                    $this->stagingPath = $stagingPath = $metadata['staging_path'];
+                    $this->backupPath = $backupPath  = $metadata['backup_path'] ?? null;
+    
+                    $this->allowBackup = $allowBackup = filter_var($metadata['allowBackup'] ?? false, FILTER_VALIDATE_BOOLEAN);
+    
+                    // Update rollback context AFTER parsing
+                    $rollbackContext['allowBackup'] = $allowBackup;
+                    $rollbackContext['backupPath']  = $backupPath;
+                    $rollbackContext['deployPath']  = $deployPath;
+                    $rollbackContext['cronRunId']   = $cronRunId;
+                    $rollbackContext['deploymentStarted'] = false;
+    
+                    $deployZipPath = $stagingPath . DIRECTORY_SEPARATOR . "deploy.zip";
+    
+                    if (!file_exists($deployZipPath)) {
+                        throw new \Exception("Deployment package not found at: {$deployZipPath}");
+                    }
+    
+                    $this->logInfo("Processing deployment job {$job->id}");
+    
+                    // Backup
+                    if ($allowBackup) {
+                        $this->createBackupWithZipArchive($deployPath, $backupPath);
+                        $this->logInfo("Backup created at {$backupPath}");
+                    }
+    
+                    // Extract
+                    $this->logInfo("Starting extraction...");
+                    $extractResult = $this->extractZip($deployZipPath, $deployPath);
+    
+                    if (!$extractResult['success']) {
+                        throw new \Exception('Extraction failed: ' . $extractResult['message']);
+                    }
+    
+                    // Mark deployment started ONLY after successful extraction
+                    $rollbackContext['deploymentStarted'] = true;
+    
+                    // Post-deploy tasks 
+                    $normalizeBool = $this->normalizeDeploymentOptions($metadata['options'] ?? []);
+                    $runMigrations = $normalizeBool['runMigrations'];
+                    $clearCache    = $normalizeBool['clearCache'];
+                    $runComposer   = $normalizeBool['runComposer'];
+
+                    if ($runMigrations || $clearCache || $runComposer) {
+                        $this->runPostDeploymentTasks($deployPath, [
+                            'runMigrations' => $runMigrations,
+                            'clearCache'    => $clearCache,
+                            'runComposer'   => $runComposer,
+                        ]);
+                    }
+    
+                    // Logging
+                    $this->logDeployment($extractResult['files_count'], $metadata);
+    
+                    // Cleanup
+                    $this->cleanupStaging($deployZipPath, $stagingPath, $backupPath);
+    
+                    // Mark job complete
+                    CronJob::query()->where('id', $job->id)->update([
+                        'status' => 'completed',
+                        'completed_at' => now(),
+                        'files_count' => $extractResult['files_count']
+                    ]);
+    
+                    CronRun::query()->where('id', $cronRunId)->update([
+                        'status' => 'completed',
+                        'run_completed_at' => now(),
+                        'message' => "Deployment successful ({$extractResult['files_count']} files)"
+                    ]);
+    
+                    $jobsProcessed++;
+                    $this->logInfo("Deployment job {$job->id} completed");
+    
+                } catch (\Throwable $e) {
+                    $jobsFailed++;
+                    $errorMessage = $e->getMessage();
+    
+                    $this->logError("Deployment failed: {$errorMessage}");
+    
+                    // Rollback on exception
+                    if (
+                        $rollbackContext['allowBackup'] &&
+                        $rollbackContext['deploymentStarted']
+                    ) {
+                        try {
+                            $this->logInfo("Attempting rollback...");
+                            $this->restoreBackup($backupPath, $deployPath);
+                            $this->logInfo("Rollback successful");
+                        } catch (\Throwable $rollbackError) {
+                            $this->logError("Rollback failed: " . $rollbackError->getMessage());
+                        }
+                    }
+    
+                    if (isset($job)) {
+                        CronJob::query()->where('id', $job->id)->update([
+                            'status' => 'failed',
+                            'completed_at' => now(),
+                            'error_message' => $errorMessage
+                        ]);
+                    }
+    
+                    CronRun::query()->where('id', $cronRunId)->update([
+                        'status' => 'failed',
+                        'run_completed_at' => now(),
+                        'message' => "Failed: {$errorMessage}"
+                    ]);
+                }
+            }
+    
+            return [
+                'success' => true,
+                'message' => "Processed: {$jobsProcessed}, Failed: {$jobsFailed}",
+                'data' => [
+                    'jobs_found' => $jobsFound,
+                    'jobs_processed' => $jobsProcessed,
+                    'jobs_failed' => $jobsFailed
+                ]
+            ];
+    
+        } catch (\Throwable $e) {
+            $this->logError('System failure: ' . $e->getMessage());
+    
+            if ($cronRunId) {
+                CronRun::query()->where('id', $cronRunId)->update([
+                    'status' => 'failed',
+                    'run_completed_at' => now(),
+                    'message' => "System error: " . $e->getMessage()
+                ]);
+            }
+    
+            return [
+                'success' => false,
+                'message' => $e->getMessage(),
+                'data' => [
+                    'jobs_processed' => $jobsProcessed,
+                    'jobs_failed' => $jobsFailed + 1
+                ]
+            ];
+        }
+    }
+
+    /**
+     * Register deployment job with the cron_runs table
+     * Following the same pattern as bulk_reminder_processing
+     * 
+     * @param int $jobId
+     * @param array $deploymentMeta
+     * @return int
+     */
+    private function registerWithCronSystem($jobId, $deploymentMeta)
+    {
+        $cronRunData = [
+            'service_name' => self::SERVICE_NAME,
+            'service_entity_id' => $jobId,
+            'status' => 'pending',
+            'message' => 'Deployment queued for processing',
+            'created_by' => $deploymentMeta['user_id'] ?? 0,
+            'created_at' => now(),
+            'updated_at' => now()
+        ];
+        
+        $cronRunId = CronRun::query()->insertGetId($cronRunData);
+        
+        $this->logInfo("Deployment registered in cron system with ID: {$cronRunId}");
+        
+        return $cronRunId;
+    }
+
+    /**
+     * Create deployment job record in database
+     * 
+     * @param array $deploymentMeta
+     * @return int
+     */
+    private function createCronJob($deploymentMeta)
+    {
+        $jobData = [
+            'business_id' => $deploymentMeta['business_id'],
+            'client_id' => $deploymentMeta['client_id'],
+            'user_id' => $deploymentMeta['user_id'],
+            'deploy_path' => $deploymentMeta['deploy_path'],
+            'status' => 'pending',
+            'priority' => 0,
+            'metadata' => json_encode($deploymentMeta),
+            'created_at' => now(),
+            'updated_at' => now()
+        ];
+        
+        $jobId = CronJob::query()->insertGetId($jobData);
+        
+        return $jobId;
+    }
+
+    /**
+     * Check deployment job status
+     * Can check by job_id or cron_run_id
+     * 
+     * @param Request $request
+     * @return array
+     */
+    public function checkDeploymentStatus(Request $request)
+    {
+        try {
+            $input = $request->all();
+            $jobId = $input['job_id'] ?? null;
+            $cronRunId = $input['cron_run_id'] ?? null;
+            
+            if (!$jobId && !$cronRunId) {
+                throw new Exception('Either job_id or cron_run_id is required');
+            }
+            
+            // If we have cron_run_id, get the associated deployment job
+            if ($cronRunId && !$jobId) {
+                $cronRun = CronRun::query()->find($cronRunId);
+                if ($cronRun && $cronRun->service_name === self::SERVICE_NAME) {
+                    $jobId = $cronRun->service_entity_id;
+                } else {
+                    throw new Exception('Invalid cron run ID or not a deployment job');
+                }
+            }
+            
+            $job = CronJob::query()->find($jobId);
+            
+            if (!$job) {
+                throw new Exception('Deployment job not found');
+            }
+            
+            // Get associated cron run 
+            // for additional status info
+            $cronRun = CronRun::query()
+                ->where('service_name', self::SERVICE_NAME)
+                ->where('service_entity_id', $jobId)
+                ->orderBy('created_at', 'desc')
+                ->first();
+            
+            $statusData = [
+                'job_id' => $job->id,
+                'cron_run_id' => $cronRun ? $cronRun->id : null,
+                'status' => $job->status,
+                'deploy_path' => $job->deploy_path,
+                'created_at' => $job->created_at,
+                'started_at' => $job->started_at ?? null,
+                'completed_at' => $job->completed_at ?? null,
+                'files_count' => $job->files_count ?? 0,
+                'error_message' => $job->error_message ?? null,
+                'progress_percentage' => $this->calculateJobProgress($job),
+                'cron_status' => $cronRun ? $cronRun->status : null,
+                'cron_message' => $cronRun ? $cronRun->message : null
+            ];
+            
+            return [
+                'success' => true,
+                'data' => $statusData
+            ];
+            
+        } catch (Exception $e) {
+            return [
+                'success' => false,
+                'message' => $e->getMessage()
+            ];
+        }
+    }
+
+    /**
+     * Get all pending/running deployment jobs
+     * Useful for monitoring
+     * 
+     * @param Request $request
+     * @return array
+     */
+    public function getDeploymentQueue(Request $request)
+    {
+        try {
+            $cronRuns = CronRun::query()
+                ->where('service_name', self::SERVICE_NAME)
+                ->whereIn('status', ['pending', 'running'])
+                ->orderBy('created_at', 'asc')
+                ->get();
+            
+            $queue = [];
+            foreach ($cronRuns as $cronRun) {
+                $job = CronJob::query()->find($cronRun->service_entity_id);
+                $queue[] = [
+                    'cron_run_id' => $cronRun->id,
+                    'job_id' => $cronRun->service_entity_id,
+                    'status' => $cronRun->status,
+                    'deploy_path' => $job ? $job->deploy_path : 'Unknown',
+                    'created_at' => $cronRun->created_at,
+                    'message' => $cronRun->message
+                ];
+            }
+            
+            return [
+                'success' => true,
+                'data' => [
+                    'queue_count' => count($queue),
+                    'queue' => $queue
+                ]
+            ];
+            
+        } catch (Exception $e) {
+            return [
+                'success' => false,
+                'message' => $e->getMessage()
+            ];
+        }
+    }
+
+    /**
+     * Retry a failed deployment
+     * 
+     * @param Request $request
+     * @return array
+     */
+    public function retryDeployment(Request $request)
+    {
+        try {
+            $input = $request->all();
+            $jobId = $input['job_id'] ?? null;
+            
+            if (!$jobId) {
+                throw new Exception('Job ID is required');
+            }
+            
+            $job = CronJob::query()->find($jobId);
+            
+            if (!$job) {
+                throw new Exception('Deployment job not found');
+            }
+            
+            if ($job->status !== 'failed') {
+                throw new Exception('Only failed deployments can be retried');
+            }
+            
+            // Reset job status
+            CronJob::query()->where('id', $jobId)->update([
+                'status' => 'pending',
+                'error_message' => null,
+                'started_at' => null,
+                'completed_at' => null,
+                'updated_at' => now()
+            ]);
+            
+            // Register new cron run
+            $cronRunId = $this->registerWithCronSystem($jobId, json_decode($job->metadata, true));
+            
+            return [
+                'success' => true,
+                'message' => 'Deployment queued for retry',
+                'data' => [
+                    'job_id' => $jobId,
+                    'cron_run_id' => $cronRunId
+                ]
+            ];
+            
+        } catch (Exception $e) {
+            return [
+                'success' => false,
+                'message' => $e->getMessage()
+            ];
+        }
+    }
+
+    /**
+     * Calculate deployment job progress percentage
+     * 
+     * @param $job
+     * @return int
+     */
+    private function calculateJobProgress($job)
+    {
+        switch ($job->status) {
+            case 'pending':
+                return 0;
+            case 'in_progress':
+                return 50;
+            case 'completed':
+                return 100;
+            case 'failed':
+                return 0;
+            default:
+                return 0;
+        }
+    }
+
+    /**
+     * Clean up staging files after deployment
+     * 
+     * @param string $deployZipPath
+     * @param string $stagingPath
+     * @param string $backupPath
+     */
+    private function cleanupStaging($deployZipPath, $stagingPath, $backupPath)
+    {
+        // Remove the extracted zip file
+        if (file_exists($deployZipPath)) {
+            @unlink($deployZipPath);
+        }
+        
+        // Remove metadata file
+        $metaFile = $stagingPath . DIRECTORY_SEPARATOR . "deploy_meta.json";
+        if (file_exists($metaFile)) {
+            @unlink($metaFile);
+        }
+        
+        // Try to remove staging directory if empty
+        if (is_dir($stagingPath)) {
+            $files = array_diff(scandir($stagingPath), ['.', '..']);
+            if (empty($files)) {
+                @rmdir($stagingPath);
+            }
+        }
+        
+        // Clean up old backups
+        if (is_dir($backupPath)) {
+            $this->cleanupOldBackups($backupPath);
+        }
+    }
+
+    private function resolveRemotePath(string $remotePath): string
+    {
+        $remotePath = trim($remotePath);
+    
+        $basePublicPath = dirname($_SERVER['DOCUMENT_ROOT'] ?? getcwd());
+    
+        if ($remotePath === '.' || $remotePath === '/' || $remotePath === '') {
+            return rtrim($basePublicPath, '/');
+        }
+    
+        if (str_starts_with($remotePath, '/')) {
+            $cleanPath = ltrim($remotePath, '/');
+            $parentDir = dirname($basePublicPath);
+            return rtrim($parentDir . '/' . $cleanPath, '/');
+        }
+    
+        return rtrim($basePublicPath, '/') . '/' . $remotePath;
+    }
+
+    private function resolveDeployPath(string $deployPath): string
+    {
+        $deployPath = trim($deployPath);
+
+        $basePublicPath = dirname($_SERVER['DOCUMENT_ROOT'] ?? getcwd());
+
+        if ($deployPath === '.' || $deployPath === '/' || $deployPath === '') {
+            return rtrim($basePublicPath, '/');
+        }
+
+        if (str_starts_with($deployPath, '/')) {
+            $cleanPath = ltrim($deployPath, '/');
+            $parentDir = dirname($basePublicPath);
+            return rtrim($parentDir . '/' . $cleanPath, '/');
+        }
+
+        return rtrim($basePublicPath, '/') . '/' . $deployPath;
+    }
+
+    /**
+     * Validate ZIP file structure and contents
+     *
+     * @param string $zipPath
+     * @throws Exception
+     */
+    private function validateZipFile($zipPath)
+    {
+        $zip = new ZipArchive();
+        
+        if ($zip->open($zipPath) !== true) {
+            throw new Exception('Invalid or corrupted ZIP file.');
+        }
+        
+        $totalSize = 0;
+        $forbiddenFiles = [];
+        
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $filename = $zip->getNameIndex($i);
+            
+            if (substr($filename, -1) === '/') {
+                continue;
+            }
+            
+            $stat = $zip->statIndex($i);
+            $totalSize += $stat['size'];
+            
+            if ($stat['size'] > 52428800) { // 50MB
+                $forbiddenFiles[] = $filename . ' (exceeds size limit)';
+            }
+            
+            // Check for directory traversal
+            if (strpos($filename, '..') !== false) {
+                $forbiddenFiles[] = $filename . ' (contains path traversal)';
+            }
+            
+            // Check for system files
+            // if (preg_match('/\.(htaccess|htpasswd|env|git|svn)/i', $filename)) {
+            //     $forbiddenFiles[] = $filename . ' (system file not allowed)';
+            // }
+        }
+        
+        if ($totalSize > 524288000) { // 500MB total
+            throw new Exception('Deployment package exceeds maximum total size (500MB)');
+        }
+
+        $zip->close();
+
+        if (!empty($forbiddenFiles)) {
+            throw new Exception(
+                'Deployment package contains invalid files: ' . implode(', ', array_slice($forbiddenFiles, 0, 5))
+            );
+        }
+    }
+
+    /**
+     * Extract ZIP file to target directory
+     *
+     * @param string $zipPath
+     * @param string $extractPath
+     * @return array
+     */
+    private function __extractZip($zipPath, $extractPath)
+    {
+        $zip = new ZipArchive();
+
+        if ($zip->open($zipPath) !== true) {
+            return [
+                'success' => false,
+                'message' => 'Cannot open ZIP file',
+                'files_count' => 0
+            ];
+        }
+
+        if (!is_dir($extractPath)) {
+            if (!mkdir($extractPath, 0755, true)) {
+                $zip->close();
+                return [
+                    'success' => false,
+                    'message' => 'Cannot create extraction directory',
+                    'files_count' => 0
+                ];
+            }
+        }
+
+        $filesCount = $zip->numFiles;
+        $extracted = 0;
+
+        // Extract in chunks
+        for ($i = 0; $i < $filesCount; $i++) {
+            $fileName = $zip->getNameIndex($i);
+
+            if (!$zip->extractTo($extractPath, [$fileName])) {
+                $zip->close();
+                return [
+                    'success' => false,
+                    'message' => "Failed extracting file: {$fileName}",
+                    'files_count' => $extracted
+                ];
+            }
+
+            $extracted++;
+
+            // prevent timeout
+            if ($i % 20 === 0) {
+                @set_time_limit(5);
+            }
+        }
+
+        $zip->close();
+
+        return [
+            'success' => true,
+            'message' => 'Extraction successful (chunked)',
+            'files_count' => $extracted
+        ];
+    }
+
+    private function extractZip($zipPath, $extractPath)
+    {
+        $zip = new ZipArchive();
+        
+        if ($zip->open($zipPath) !== true) {
+            return [
+                'success' => false,
+                'message' => 'Cannot open ZIP file',
+                'files_count' => 0
+            ];
+        }
+
+        if (!is_dir($extractPath)) {
+            if (!mkdir($extractPath, 0755, true)) {
+                $zip->close();
+                return [
+                    'success' => false,
+                    'message' => 'Cannot create extraction directory',
+                    'files_count' => 0
+                ];
+            }
+        }
+
+        // Extract files
+        if ($zip->extractTo($extractPath)) {
+            $filesCount = $zip->numFiles;
+            $zip->close();
+            
+            return [
+                'success' => true,
+                'message' => 'Extraction successful',
+                'files_count' => $filesCount
+            ];
+        } else {
+            $zip->close();
+            
+            return [
+                'success' => false,
+                'message' => 'Extraction failed',
+                'files_count' => 0
+            ];
+        }
+    }
+
+    /**
+     * Create backup of current files before deployment
+     *
+     * @param string $sourcePath
+     * @param string $backupPath
+     * @throws Exception
+     */
+    private function createBackup($sourcePath, $backupPath)
+    {
+        date_default_timezone_set(env('APP_TIMEZONE') ?? 'Africa/Nairobi');
+    
+        if (!is_dir($sourcePath)) {
+            return;
+        }
+    
+        if (!is_dir($backupPath) && !mkdir($backupPath, 0755, true)) {
+            throw new Exception('Cannot create backup directory');
+        }
+    
+        $this->logInfo('BACKUP PATH CREATED: ' . $backupPath);
+    
+        // SAFE filename
+        $backupFile = $backupPath . DIRECTORY_SEPARATOR . 'backup_' . date('Ymd_His') . '.zip';
+    
+        $backupDirName = basename($backupPath);
+    
+        // Exclusions
+        $exclude = [
+            escapeshellarg($backupDirName . '/*'),
+            escapeshellarg('deploy.zip'),
+            escapeshellarg('node_modules/*'),
+            escapeshellarg('vendor/*'),
+            escapeshellarg('.git/*'),
+        ];
+    
+        $excludeString = implode(' ', array_map(fn($e) => "-x $e", $exclude));
+    
+        $command = sprintf(
+            'cd %s && zip -rq %s . %s',
+            escapeshellarg($sourcePath),
+            escapeshellarg($backupFile),
+            $excludeString
+        );
+    
+        $this->logInfo("Running backup command: {$command}");
+    
+        \exec($command . ' 2>&1', $output, $returnVar);
+    
+        $this->logInfo("ZIP OUTPUT: " . implode("\n", $output));
+        $this->logInfo("ZIP RETURN CODE: {$returnVar}");
+    
+        if ($returnVar !== 0) {
+            throw new Exception('Backup failed using system zip');
+        }
+    
+        $this->cleanupOldBackups($backupPath);
+    }
+
+    /**
+     * Create backup of current files before deployment
+     * with zip archive php library
+     *
+     * @param string $sourcePath
+     * @param string $backupPath
+     * @throws Exception
+     */
+    private function createBackupWithZipArchive($sourcePath, $backupPath)
+    {
+        date_default_timezone_set(env('APP_TIMEZONE') ?? 'Africa/Nairobi');
+    
+        if (!is_dir($sourcePath)) {
+            return;
+        }
+    
+        if (!is_dir($backupPath) && !mkdir($backupPath, 0755, true)) {
+            throw new Exception('Cannot create backup directory');
+        }
+    
+        if (!is_writable($backupPath)) {
+            throw new Exception('Backup directory is not writable: ' . $backupPath);
+        }
+    
+        $this->logInfo('BACKUP PATH CREATED: ' . $backupPath);
+    
+        $backupFile = $backupPath . DIRECTORY_SEPARATOR . 'backup_' . date('Ymd_His') . '.zip';
+    
+        $backupDirName = basename($backupPath);
+        $sourceLength = strlen($sourcePath) + 1;
+    
+        $zip = new \ZipArchive();
+    
+        $result = $zip->open($backupFile, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+    
+        if ($result !== true) {
+            throw new Exception("ZipArchive open failed with code: {$result} | Path: {$backupFile}");
+        }
+    
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator(
+                $sourcePath,
+                \FilesystemIterator::SKIP_DOTS | \FilesystemIterator::FOLLOW_SYMLINKS
+            ),
+            \RecursiveIteratorIterator::LEAVES_ONLY
+        );
+    
+        foreach ($iterator as $file) {
+            if (!$file->isFile()) {
+                continue;
+            }
+    
+            $filePath = $file->getPathname();
+            $relativePath = substr($filePath, $sourceLength);
+    
+            if (
+                str_starts_with($relativePath, $backupDirName) ||
+                str_starts_with($relativePath, 'node_modules') ||
+                str_starts_with($relativePath, 'vendor') ||
+                str_starts_with($relativePath, '.git') ||
+                $relativePath === 'deploy.zip'
+            ) {
+                continue;
+            }
+    
+            if (!$zip->addFile($filePath, $relativePath)) {
+                $this->logInfo("Failed to add file: {$filePath}");
+                continue;
+            }
+    
+            $zip->setCompressionName($relativePath, \ZipArchive::CM_STORE);
+        }
+    
+        $zip->close();
+    
+        if (!file_exists($backupFile)) {
+            throw new Exception('Backup zip was not created: ' . $backupFile);
+        }
+    
+        $this->logInfo("Backup created: {$backupFile}");
+    
+        $this->cleanupOldBackups($backupPath);
+    }
+
+    /**
+     * Restore files from backup if deployment fails
+     *
+     * @param string $backupPath
+     * @param string $targetPath
+     */
+    private function restoreBackup($backupPath, $targetPath)
+    {
+        // Find latest backup
+        $backupExceptions = $this->restoreBackupExceptions;
+        array_push($backupExceptions, basename($backupPath));
+
+        $backups = glob($backupPath . DIRECTORY_SEPARATOR . 'backup_*.zip');
+        
+        if (empty($backups)) {
+            return;
+        }
+
+        rsort($backups);
+        $latestBackup = $backups[0];
+
+        // Clear target directory (except backups)
+        $this->deleteDirectoryContents($targetPath, $backupExceptions);
+
+        // Extract backup
+        $zip = new ZipArchive();
+        if ($zip->open($latestBackup) === true) {
+            $zip->extractTo($targetPath);
+            $zip->close();
+        }
+    }
+
+    /**
+     * Run post-deployment tasks
+     *
+     * @param string $extractPath
+     */
+    private function runPostDeploymentTasks($extractPath, array $options = [])
+    {
+        /**
+         * Clear cache directories
+         */
+        if (!empty($options['clearCache'])) {
+            $cacheDirs = ['storage/cache', 'storage/views', 'storage/compiled', 'cache', 'tmp'];
+            
+            foreach ($cacheDirs as $cacheDir) {
+                $fullPath = $extractPath . DIRECTORY_SEPARATOR . $cacheDir;
+                if (is_dir($fullPath)) {
+                    $this->deleteDirectoryContents($fullPath);
+                }
+            }
+    
+            $this->logInfo('Cache cleared');
+        }
+    
+        /**
+         * Set permissions (always safe — keep unconditional)
+         */
+        $this->setDirectoryPermissions($extractPath);
+    
+        /**
+         * Run migrations
+         */
+        if (!empty($options['runMigrations'])) {
+            $migrationScript = $extractPath . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'services' . DIRECTORY_SEPARATOR . 'MigrationRunner.php';
+    
+            if (file_exists($migrationScript)) {
+                try {
+                    include_once $migrationScript;
+                    $this->logInfo('Migrations executed');
+                } catch (Exception $e) {
+                    $this->logError('Migration failed: ' . $e->getMessage());
+                }
+            } else {
+                $this->logInfo('No migration script found');
+            }
+        }
+    
+        /**
+         * Composer handling
+         */
+        if (!empty($options['runComposer'])) {
+            $composerJson = $extractPath . DIRECTORY_SEPARATOR . 'composer.json';
+            $vendorDir = $extractPath . DIRECTORY_SEPARATOR . 'vendor';
+    
+            if (file_exists($composerJson)) {
+                if (!is_dir($vendorDir)) {
+                    $this->logInfo('Composer install required (vendor missing)');
+                    
+                    // execute composer(OPTIONAL - FOR UPDATES THAT INCLUDES VENDOR READY)
+                    // exec("cd {$extractPath} && composer install --no-dev --optimize-autoloader 2>&1", $output, $code);
+                } else {
+                    $this->logInfo('Composer already installed');
+                }
+            }
+        }
+    }
+
+    /**
+     * Log deployment activity
+     *
+     * @param int $filesDeployed
+     */
+    private function logDeployment(int $filesDeployed, array $metadata): void
+    {
+        try {
+            $userId = auth()->id ?? null;
+
+            SystemActivity::query()->insert([
+                'business_id'   => $metadata['client_id'] ?? null,
+                'client_id'   => $metadata['business_id'] ?? null,
+                'activity_name' => 'Deployment',
+                'activity_type' => 'deployment',
+
+                'metadata' => json_encode([
+                    'files_deployed' => $filesDeployed,
+                    'ip_address'     => $_SERVER['REMOTE_ADDR'] ?? null,
+                    'user_agent'     => $_SERVER['HTTP_USER_AGENT'] ?? null,
+                ]),
+
+                'deleted'     => null,
+                'deleted_by'  => null,
+                'user_id'     => $userId,
+
+                'details'     => "Application deployed successfully: {$filesDeployed} files extracted",
+
+                'created_at'  => now(),
+                'updated_at'  => now(),
+            ]);
+
+        } catch (\Exception $e) {
+            $this->logError('Deployment activity logging failed: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Clean up temporary files
+     *
+     * @param string $deployZipPath
+     * @param string $backupPath
+     */
+    private function cleanup($deployZipPath, $backupPath)
+    {
+        if (file_exists($deployZipPath)) {
+            unlink($deployZipPath);
+        }
+        
+        $this->cleanupOldBackups($backupPath);
+    }
+
+    /**
+     * Clean up old backups keeping only the latest ones
+     *
+     * @param string $backupPath
+     */
+    private function cleanupOldBackups($backupPath)
+    {
+        if (!is_dir($backupPath)) {
+            return;
+        }
+        
+        $backups = glob($backupPath . DIRECTORY_SEPARATOR . 'backup_*.zip');
+        
+        if (count($backups) > 5) {
+            rsort($backups);
+            $oldBackups = array_slice($backups, 5);
+            
+            foreach ($oldBackups as $oldBackup) {
+                if (file_exists($oldBackup)) {
+                    unlink($oldBackup);
+                }
+            }
+        }
+    }
+    
+    /**
+     * Delete directory contents except specified folders
+     *
+     * @param string $dir
+     * @param array $exclude
+     * @return bool
+     */
+    private function deleteDirectoryContents($dir, $exclude = [])
+    {
+        if (!is_dir($dir)) {
+            return false;
+        }
+
+        $files = array_diff(scandir($dir), ['.', '..']);
+        
+        foreach ($files as $file) { 
+            if (in_array($file, $exclude)) {
+                continue;
+            }
+            
+            $path = $dir . DIRECTORY_SEPARATOR . $file;
+            
+            if (is_dir($path)) {
+                $this->deleteDirectoryContents($path);
+                rmdir($path);
+            } else {
+                unlink($path);
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Set proper directory permissions
+     *
+     * @param string $path
+     */
+    private function setDirectoryPermissions($path)
+    {
+        if (!is_dir($path)) {
+            return;
+        }
+        
+        try {
+            $iterator = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($path, \RecursiveDirectoryIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::SELF_FIRST
+            );
+
+            foreach ($iterator as $item) {
+                if ($item->isDir()) {
+                    @chmod($item->getPathname(), 0755);
+                } else {
+                    @chmod($item->getPathname(), 0644);
+                }
+            }
+        } catch (Exception $e) {
+            $this->logError('Permission setting failed: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Get application version if available
+     *
+     * @param string $extractPath
+     * @return string
+     */
+    private function getAppVersion($extractPath)
+    {
+        $versionFile = $extractPath . DIRECTORY_SEPARATOR . 'version.txt';
+        
+        if (file_exists($versionFile)) {
+            return trim(file_get_contents($versionFile));
+        }
+
+        $composerJson = $extractPath . DIRECTORY_SEPARATOR . 'composer.json';
+        if (file_exists($composerJson)) {
+            $composer = json_decode(file_get_contents($composerJson), true);
+            return $composer['version'] ?? 'unknown';
+        }
+
+        return 'unknown';
+    }
+
+    /**
+     * Log info message
+     *
+     * @param string $message
+     */
+    private function logInfo($message)
+    {
+        $this->writeLog('INFO', $message);
+    }
+
+    /**
+     * Log error message
+     *
+     * @param string $message
+     */
+    private function logError($message)
+    {
+        $this->writeLog('ERROR', $message);
+    }
+
+    /**
+     * Write to log file
+     *
+     * @param string $level
+     * @param string $message
+     */
+    private function writeLog($level, $message)
+    {
+        $logDir = $this->deployPath . DIRECTORY_SEPARATOR . 'public' . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'logs';
+        
+        if (!is_dir($logDir)) {
+            @mkdir($logDir, 0755, true);
+        }
+
+        $logFile = $logDir . DIRECTORY_SEPARATOR . 'deployment.log';
+        $timestamp = now();
+        
+        @file_put_contents(
+            $logFile, 
+            "[{$timestamp}] [{$level}] {$message}\n", 
+            FILE_APPEND | LOCK_EX
+        );
+    }
+}

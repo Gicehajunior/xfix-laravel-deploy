@@ -1,0 +1,22 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class SystemActivity extends Model
+{
+    protected $table = 'systemactivities';
+
+    protected $fillable = [
+        'business_id',
+        'client_id',
+        'activity_name',
+        'activity_type',
+        'metadata',
+        'deleted',
+        'deleted_by',
+        'user_id',
+        'details',
+    ];
+}

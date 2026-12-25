@@ -1,0 +1,24 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class CronJob extends Model
+{
+    protected $table = 'cron_jobs';
+
+    protected $fillable = [
+        'business_id',
+        'client_id',
+        'user_id',
+        'deploy_path',
+        'status',
+        'priority',
+        'started_at',
+        'completed_at',
+        'files_count',
+        'error_message',
+        'metadata',
+    ];
+}
